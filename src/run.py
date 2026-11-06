@@ -4,12 +4,14 @@ import processing
 from subject import Cohort
 
 
-def __main__():
+def __main__() -> None:
     # download_dataset()
     cohort = Cohort.from_participants()
     # print(cohort.subjects[0].load("events"))
     subject = cohort.included()[0]
-    trials = processing.match_trials(subject.load("events"))
+    trials = processing.match_trials(
+        subject.load_table("events"), subject.load_table("log_1"), subject.load_table("log_2")
+    )
     # for subject in cohort.subjects:
     #    try:
     #       trials = processing.match_trials(subject.load("events"))
@@ -29,7 +31,7 @@ def __main__():
 # analysis.figures(cohort.included())
 
 
-def download_dataset():
+def download_dataset() -> None:
     on.download(
         dataset="ds004796",
         target_dir="raw_data",

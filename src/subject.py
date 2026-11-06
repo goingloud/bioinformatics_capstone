@@ -29,6 +29,7 @@ derivatives/ (one folder per person) with a cohort.tsv indexing everyone:
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Self
 
 import mne
 import pandas as pd
@@ -38,6 +39,9 @@ from mne_bids import get_bids_path_from_fname, read_raw_bids
 BIDS_DIR = Path("raw_data")
 TASK = "msit"
 DERIVATIVES_DIR = BIDS_DIR / "derivatives" / "msit_pipeline"
+
+# Every kind of data Subject.save() can write and Subject.load() can return.
+SavedData = pd.DataFrame | mne.io.BaseRaw | mne.BaseEpochs | mne.Evoked | list[mne.Evoked]
 
 
 @dataclass
@@ -55,10 +59,10 @@ class Subject:
 
     # field(default_factory=dict) gives each Subject its own new empty dict.
     # (Writing "= {}" would make every Subject share one dict.)
-    erp_measures: dict = field(default_factory=dict)  # measure name -> mean voltage
-    files: dict = field(default_factory=dict)  # name -> path; use save() and load()
+    erp_measures: dict[str, float] = field(default_factory=dict)  # measure name -> mean voltage
+    files: dict[str, Path] = field(default_factory=dict)  # name -> path; use save() and load()
 
-    def save(self, name, obj):
+    def save(self, name: str, obj: SavedData) -> Path:
         """Write a result to this person's derivatives folder and record it as files[name].
 
         obj can be a pandas DataFrame (saved as .tsv), or an MNE Raw, Epochs, Evoked,
@@ -96,7 +100,7 @@ class Subject:
         self.files[name] = path
         return path
 
-    def load(self, name):
+    def load(self, name: str) -> SavedData:
         """Read the file recorded as files[name] and return it.
 
         "raw" is the original recording, read through mne-bids so the dataset's channel
@@ -108,7 +112,7 @@ class Subject:
 
         if path.suffix == ".vhdr":
             bids_path = get_bids_path_from_fname(path)
-            raw = read_raw_bids(bids_path, verbose=False)
+            raw: mne.io.BaseRaw = read_raw_bids(bids_path, verbose=False)
             raw.load_data()
             return raw
 
@@ -133,8 +137,15 @@ class Subject:
 
         raise ValueError(f"don't know how to read {path}")
 
+    def load_table(self, name: str) -> pd.DataFrame:
+        """Like load(), but promises a table, so type checkers know what comes back."""
+        data = self.load(name)
+        if not isinstance(data, pd.DataFrame):
+            raise TypeError(f"'{name}' is a {type(data).__name__}, not a table")
+        return data
 
-def read_task_log(path):
+
+def read_task_log(path: Path) -> pd.DataFrame:
     """Read one block's task log (written by the Presentation software) as a table.
 
     The file is tab-separated despite ending in .txt. Only the three columns that line
@@ -161,12 +172,13 @@ def read_task_log(path):
 class Cohort:
     """Every participant in the study, saved to and loaded from cohort.tsv."""
 
-    subjects: list = field(default_factory=list)
+    subjects: list[Subject] = field(default_factory=list)
 
     # A classmethod is called on the class itself, e.g. Cohort.from_participants(),
-    # and is used here to build a new Cohort. "cls" means the Cohort class.
+    # and is used here to build a new Cohort. "cls" means the Cohort class, and the
+    # return type "Self" means "an object of this class", i.e. a Cohort.
     @classmethod
-    def from_participants(cls, bids_dir=BIDS_DIR):
+    def from_participants(cls, bids_dir: Path = BIDS_DIR) -> Self:
         """Build a Subject for each person who did the EEG session.
 
         Points each Subject at their original files:
@@ -181,7 +193,7 @@ class Cohort:
         """
         table = pd.read_csv(bids_dir / "participants.tsv", sep="\t")
 
-        subjects = []
+        subjects: list[Subject] = []
         # to_dict("records") turns the table into a list of rows, each a dict of column -> value
         for row in table.to_dict("records"):
             if row["second_phase"] != 1:  # the EEG session was the study's second phase
@@ -212,27 +224,27 @@ class Cohort:
 
         return cls(subjects)
 
-    def included(self):
+    def included(self) -> list[Subject]:
         """The subjects not ruled out so far. Shrinks as each step excludes people.
 
         Loop over this in every step, so people already excluded are skipped.
         """
-        kept = []
+        kept: list[Subject] = []
         for subject in self.subjects:
             if subject.excluded is None:
                 kept.append(subject)
         return kept
 
-    def save(self, path=DERIVATIVES_DIR / "cohort.tsv"):
+    def save(self, path: Path = DERIVATIVES_DIR / "cohort.tsv") -> Path:
         """Write one row per subject to a TSV and return its path.
 
         Columns are the subject's details, then one "erp_<name>" column per ERP measure
         and one "file_<name>" column per file. A subject missing a measure or file gets
         an empty cell. Only file paths are written, not the EEG itself.
         """
-        rows = []
+        rows: list[dict[str, Any]] = []
         for subject in self.subjects:
-            row = {
+            row: dict[str, Any] = {
                 "sub_id": subject.sub_id,
                 "age": subject.age,
                 "sex": subject.sex,
@@ -250,11 +262,11 @@ class Cohort:
         return path
 
     @classmethod
-    def load(cls, path=DERIVATIVES_DIR / "cohort.tsv"):
+    def load(cls, path: Path = DERIVATIVES_DIR / "cohort.tsv") -> Self:
         """Rebuild a Cohort from a TSV written by save(). No EEG is loaded."""
         table = pd.read_csv(path, sep="\t")
 
-        subjects = []
+        subjects: list[Subject] = []
         for row in table.to_dict("records"):
             subject = Subject(
                 sub_id=row["sub_id"],
