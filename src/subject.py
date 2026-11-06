@@ -32,15 +32,12 @@ from pathlib import Path
 
 import mne
 import pandas as pd
-from mne_bids import BIDSPath, get_bids_path_from_fname, read_raw_bids
+from mne_bids import get_bids_path_from_fname, read_raw_bids
 
 # Settings. Paths are relative, so run the pipeline from the project root.
 BIDS_DIR = Path("raw_data")
 TASK = "msit"
 DERIVATIVES_DIR = BIDS_DIR / "derivatives" / "msit_pipeline"
-
-# Everything Subject.save() can write and Subject.load() can return.
-Data = mne.io.BaseRaw | mne.BaseEpochs | mne.Evoked | list[mne.Evoked] | pd.DataFrame
 
 
 @dataclass
@@ -52,76 +49,85 @@ class Subject:
     sex: int  # 0 = male, 1 = female
     apoe_e4: int  # number of APOE e4 alleles (0, 1 or 2), the Alzheimer's risk variant
 
-    erp_measures: dict = field(default_factory=dict)  # measure name -> mean voltage in its window
     # Why this person was ruled out; None means not ruled out so far. Everyone starts
     # included, and the first screening or processing step they fail records its reason here.
     excluded: str | None = None
 
-    # Name -> path for every file this person has, original or derived.
-    # Use save() and load() rather than reading or writing these paths directly.
-    files: dict[str, Path] = field(default_factory=dict)
+    # field(default_factory=dict) gives each Subject its own new empty dict.
+    # (Writing "= {}" would make every Subject share one dict.)
+    erp_measures: dict = field(default_factory=dict)  # measure name -> mean voltage
+    files: dict = field(default_factory=dict)  # name -> path; use save() and load()
 
-    def save(self, name: str, obj: Data) -> Path:
+    def save(self, name, obj):
         """Write a result to this person's derivatives folder and record it as files[name].
 
-        The file type follows the object: a DataFrame becomes <sub_id>_<name>.tsv, and
-        MNE Raw, Epochs or Evoked become <sub_id>_<name>-raw.fif, -epo.fif or -ave.fif.
-        Saving under a name that already exists overwrites it, except for original data
-        (anything outside DERIVATIVES_DIR), which raises ValueError.
+        obj can be a pandas DataFrame (saved as .tsv), or an MNE Raw, Epochs, Evoked,
+        or list of Evoked (saved as .fif). Saving under a name that already exists
+        overwrites it, except for original data, which raises ValueError.
 
         Returns the path written.
         """
-        if name in self.files and not self.files[name].is_relative_to(DERIVATIVES_DIR):
-            raise ValueError(
-                f"'{name}' is original data at {self.files[name]}; save under a new name"
-            )
+        # Original data lives outside the derivatives folder and must never be overwritten.
+        if name in self.files:
+            old_path = self.files[name]
+            if not old_path.is_relative_to(DERIVATIVES_DIR):
+                raise ValueError(f"'{name}' is original data at {old_path}; use a new name")
 
-        sub_dir = DERIVATIVES_DIR / self.sub_id
-        sub_dir.mkdir(parents=True, exist_ok=True)
-        stem = f"{self.sub_id}_{name}"
+        folder = DERIVATIVES_DIR / self.sub_id
+        folder.mkdir(parents=True, exist_ok=True)
+        start = f"{self.sub_id}_{name}"  # e.g. "sub-01_epochs"
 
         # The -raw/-epo/-ave endings are MNE's naming convention; load() relies on them.
         if isinstance(obj, pd.DataFrame):
-            path = sub_dir / f"{stem}.tsv"
+            path = folder / f"{start}.tsv"
             obj.to_csv(path, sep="\t", index=False)
         elif isinstance(obj, mne.io.BaseRaw):
-            path = sub_dir / f"{stem}-raw.fif"
+            path = folder / f"{start}-raw.fif"
             obj.save(path, overwrite=True)
         elif isinstance(obj, mne.BaseEpochs):
-            path = sub_dir / f"{stem}-epo.fif"
+            path = folder / f"{start}-epo.fif"
             obj.save(path, overwrite=True)
-        elif isinstance(obj, mne.Evoked | list):
-            path = sub_dir / f"{stem}-ave.fif"
+        elif isinstance(obj, mne.Evoked) or isinstance(obj, list):
+            path = folder / f"{start}-ave.fif"
             mne.write_evokeds(path, obj, overwrite=True)
         else:
-            raise TypeError(f"can't save {type(obj).__name__}")
+            raise TypeError(f"can't save a {type(obj).__name__}")
 
         self.files[name] = path
         return path
 
-    def load(self, name: str) -> Data:
-        """Read the file recorded as files[name], fully loaded into memory.
+    def load(self, name):
+        """Read the file recorded as files[name] and return it.
 
-        "raw" is the original recording, read through mne-bids so channel and event
-        information from the dataset is attached. "events" is the dataset's events table.
-        An Evoked file saved from a list comes back as a list, unless it holds only one
-        condition, in which case it comes back as a single Evoked.
+        "raw" is the original recording, read through mne-bids so the dataset's channel
+        and event information is attached. "events" is the dataset's events table.
+        An Evoked file holding one condition comes back as a single Evoked;
+        one holding several comes back as a list.
         """
         path = self.files[name]
+
         if path.suffix == ".vhdr":
-            return read_raw_bids(get_bids_path_from_fname(path), verbose=False).load_data()
+            bids_path = get_bids_path_from_fname(path)
+            raw = read_raw_bids(bids_path, verbose=False)
+            raw.load_data()
+            return raw
+
         if path.suffix == ".tsv":
             return pd.read_csv(path, sep="\t")
+
         if path.name.endswith("-raw.fif"):
             return mne.io.read_raw_fif(path, preload=True)
+
         if path.name.endswith("-epo.fif"):
             return mne.read_epochs(path, preload=True)
+
         if path.name.endswith("-ave.fif"):
-            # MNE declares this returns either a list or a single Evoked, so handle both.
             evokeds = mne.read_evokeds(path)
+            # MNE may hand back a list or a single Evoked, so check before indexing.
             if isinstance(evokeds, list) and len(evokeds) == 1:
                 return evokeds[0]
             return evokeds
+
         raise ValueError(f"don't know how to read {path}")
 
 
@@ -129,104 +135,112 @@ class Subject:
 class Cohort:
     """Every participant in the study, saved to and loaded from cohort.tsv."""
 
-    subjects: list[Subject] = field(default_factory=list)
+    subjects: list = field(default_factory=list)
 
+    # A classmethod is called on the class itself, e.g. Cohort.from_participants(),
+    # and is used here to build a new Cohort. "cls" means the Cohort class.
     @classmethod
-    def from_participants(cls, bids_dir: Path = BIDS_DIR) -> "Cohort":
+    def from_participants(cls, bids_dir=BIDS_DIR):
         """Build a Subject for each person who did the EEG session.
 
-        Reads participants.tsv and points each Subject at their original recording
-        ("raw") and events table ("events"). This is the first screening step: anyone
-        whose recording is missing is excluded with "no MSIT recording". Excluded people
-        are marked, not dropped, so everyone still appears in cohort.tsv with their reason.
+        Points each Subject at their original recording ("raw") and events table
+        ("events"). This is the first screening step: anyone whose recording is
+        missing is excluded with "no MSIT recording". Excluded people are marked,
+        not removed, so everyone still appears in cohort.tsv with their reason.
         """
-        df = pd.read_csv(
-            bids_dir / "participants.tsv",
-            sep="\t",
-            usecols=["participant_id", "age", "sex", "APOE_haplotype", "second_phase"],
-        )
-        df = df[df["second_phase"] == 1]  # the EEG session was the study's second phase
+        table = pd.read_csv(bids_dir / "participants.tsv", sep="\t")
 
         subjects = []
-        for row in df.to_dict("records"):
+        # to_dict("records") turns the table into a list of rows, each a dict of column -> value
+        for row in table.to_dict("records"):
+            if row["second_phase"] != 1:  # the EEG session was the study's second phase
+                continue
+
             sub_id = row["participant_id"]
-            raw = BIDSPath(
-                root=bids_dir,
-                subject=sub_id.removeprefix("sub-"),
-                task=TASK,
-                datatype="eeg",
-                suffix="eeg",
-                extension=".vhdr",
+            subject = Subject(
+                sub_id=sub_id,
+                age=int(row["age"]),
+                sex=int(row["sex"]),
+                apoe_e4=row["APOE_haplotype"].count("e4"),  # stored as e.g. "e3/e4"
             )
-            events = raw.copy().update(suffix="events", extension=".tsv")
-            subjects.append(
-                Subject(
-                    sub_id=sub_id,
-                    age=int(row["age"]),
-                    sex=int(row["sex"]),
-                    apoe_e4=row["APOE_haplotype"].count("e4"),  # stored as e.g. "e3/e4"
-                    files={"raw": raw.fpath, "events": events.fpath},
-                    excluded=None if raw.fpath.exists() else "no MSIT recording",
-                )
-            )
+
+            eeg_folder = bids_dir / sub_id / "eeg"
+            subject.files["raw"] = eeg_folder / f"{sub_id}_task-{TASK}_eeg.vhdr"
+            subject.files["events"] = eeg_folder / f"{sub_id}_task-{TASK}_events.tsv"
+
+            if not subject.files["raw"].exists():
+                subject.excluded = "no MSIT recording"
+
+            subjects.append(subject)
+
         return cls(subjects)
 
-    def included(self) -> list[Subject]:
+    def included(self):
         """The subjects not ruled out so far. Shrinks as each step excludes people.
 
         Loop over this in every step, so people already excluded are skipped.
         """
-        return [s for s in self.subjects if s.excluded is None]
+        kept = []
+        for subject in self.subjects:
+            if subject.excluded is None:
+                kept.append(subject)
+        return kept
 
-    def save(self, path: Path = DERIVATIVES_DIR / "cohort.tsv") -> Path:
+    def save(self, path=DERIVATIVES_DIR / "cohort.tsv"):
         """Write one row per subject to a TSV and return its path.
 
-        Columns are the subject's fields, then one erp_<name> column per ERP measure and
-        one file_<name> column per recorded file. Subjects missing a measure or file get
-        an empty cell. The EEG files themselves aren't touched; only their paths are written.
+        Columns are the subject's details, then one "erp_<name>" column per ERP measure
+        and one "file_<name>" column per file. A subject missing a measure or file gets
+        an empty cell. Only file paths are written, not the EEG itself.
         """
         rows = []
-        for s in self.subjects:
+        for subject in self.subjects:
             row = {
-                "sub_id": s.sub_id,
-                "age": s.age,
-                "sex": s.sex,
-                "apoe_e4": s.apoe_e4,
-                "excluded": s.excluded,
+                "sub_id": subject.sub_id,
+                "age": subject.age,
+                "sex": subject.sex,
+                "apoe_e4": subject.apoe_e4,
+                "excluded": subject.excluded,
             }
-            row |= {f"erp_{k}": v for k, v in s.erp_measures.items()}
-            row |= {f"file_{k}": v for k, v in s.files.items()}
+            for measure, value in subject.erp_measures.items():
+                row["erp_" + measure] = value
+            for file_name, file_path in subject.files.items():
+                row["file_" + file_name] = file_path
             rows.append(row)
+
         path.parent.mkdir(parents=True, exist_ok=True)
         pd.DataFrame(rows).to_csv(path, sep="\t", index=False)
         return path
 
     @classmethod
-    def load(cls, path: Path = DERIVATIVES_DIR / "cohort.tsv") -> "Cohort":
-        """Rebuild a Cohort from a TSV written by save(), without loading any EEG."""
-        df = pd.read_csv(path, sep="\t")
+    def load(cls, path=DERIVATIVES_DIR / "cohort.tsv"):
+        """Rebuild a Cohort from a TSV written by save(). No EEG is loaded."""
+        table = pd.read_csv(path, sep="\t")
+
         subjects = []
-        for row in df.to_dict("records"):
-            # Empty cells read back as NaN; drop them so a missing measure or file stays missing.
-            present = {k: v for k, v in row.items() if pd.notna(v)}
-            subjects.append(
-                Subject(
-                    sub_id=str(present["sub_id"]),
-                    age=int(present["age"]),
-                    sex=int(present["sex"]),
-                    apoe_e4=int(present["apoe_e4"]),
-                    excluded=present.get("excluded"),
-                    # str(k) keeps Pylance happy: pandas types column names as Hashable.
-                    erp_measures={
-                        str(k).removeprefix("erp_"): v
-                        for k, v in present.items()
-                        if str(k).startswith("erp_")
-                    },
-                    files={
-                        str(k).removeprefix("file_"): Path(v)
-                        for k, v in present.items()
-                        if str(k).startswith("file_")
-                    },
-                )
+        for row in table.to_dict("records"):
+            subject = Subject(
+                sub_id=row["sub_id"],
+                age=int(row["age"]),
+                sex=int(row["sex"]),
+                apoe_e4=int(row["apoe_e4"]),
             )
+
+            # Empty cells are read back as NaN ("not a number"), so treat them as missing.
+            if not pd.isna(row["excluded"]):
+                subject.excluded = row["excluded"]
+
+            for column, value in row.items():
+                column = str(column)  # column names are text; str() makes that clear to Pylance
+                if pd.isna(value):
+                    continue
+                if column.startswith("erp_"):
+                    measure = column[len("erp_") :]
+                    subject.erp_measures[measure] = value
+                elif column.startswith("file_"):
+                    file_name = column[len("file_") :]
+                    subject.files[file_name] = Path(value)
+
+            subjects.append(subject)
+
         return cls(subjects)
