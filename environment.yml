@@ -2,6 +2,10 @@ name: bioinformatics_capstone
 channels:
   - conda-forge
 dependencies:
+  - autoreject
+  - openneuro-py
+  - mne-bids
+  - mne
   - python=3.12
   - ipykernel
   - ruff

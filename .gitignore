@@ -1,4 +1,12 @@
+# environment and tool caches
 .conda/
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
+.ruff_cache/
+.DS_Store
+
+# data: downloaded from OpenNeuro, and pipeline outputs in raw_data/derivatives/,
+# both rebuilt by run.py
+raw_data/
+artifacts/
