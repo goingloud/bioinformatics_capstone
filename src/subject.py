@@ -117,8 +117,11 @@ class Subject:
         if path.name.endswith("-epo.fif"):
             return mne.read_epochs(path, preload=True)
         if path.name.endswith("-ave.fif"):
+            # MNE declares this returns either a list or a single Evoked, so handle both.
             evokeds = mne.read_evokeds(path)
-            return evokeds[0] if len(evokeds) == 1 else evokeds
+            if isinstance(evokeds, list) and len(evokeds) == 1:
+                return evokeds[0]
+            return evokeds
         raise ValueError(f"don't know how to read {path}")
 
 
