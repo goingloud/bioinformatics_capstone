@@ -115,6 +115,9 @@ class Subject:
         if path.suffix == ".tsv":
             return pd.read_csv(path, sep="\t")
 
+        if path.suffix == ".txt":
+            return read_task_log(path)
+
         if path.name.endswith("-raw.fif"):
             return mne.io.read_raw_fif(path, preload=True)
 
@@ -131,6 +134,29 @@ class Subject:
         raise ValueError(f"don't know how to read {path}")
 
 
+def read_task_log(path):
+    """Read one block's task log (written by the Presentation software) as a table.
+
+    The file is tab-separated despite ending in .txt. Only the three columns that line
+    up on every row are kept:
+        Event Type  "Picture" (a screen was shown) or "Response" (a button was pressed)
+        Code        for a trial, the digits shown, with leading zeros lost ("20" is 020);
+                    "INT" is the screen between trials and "break" a rest screen;
+                    for a Response, the button pressed (1, 2 or 3)
+        Time        tenths of a millisecond since the block started
+    """
+    log = pd.read_csv(
+        path,
+        sep="\t",
+        skiprows=[1],  # the line under the header is just tabs
+        usecols=["Event Type", "Code", "Time"],
+        dtype={"Code": str},  # codes are text: "INT", "break", and digits whose zeros matter
+    )
+    log = log.dropna(subset=["Event Type"])  # the file ends with lines of empty tabs
+    log["Time"] = log["Time"].astype(int)
+    return log
+
+
 @dataclass
 class Cohort:
     """Every participant in the study, saved to and loaded from cohort.tsv."""
@@ -143,10 +169,15 @@ class Cohort:
     def from_participants(cls, bids_dir=BIDS_DIR):
         """Build a Subject for each person who did the EEG session.
 
-        Points each Subject at their original recording ("raw") and events table
-        ("events"). This is the first screening step: anyone whose recording is
-        missing is excluded with "no MSIT recording". Excluded people are marked,
-        not removed, so everyone still appears in cohort.tsv with their reason.
+        Points each Subject at their original files:
+            "raw"     the EEG recording
+            "events"  stimulus and response times on the EEG clock, with condition codes
+            "log_1"   task log for block 1: digits shown and buttons pressed (for scoring)
+            "log_2"   task log for block 2
+
+        This is the first screening step: anyone missing one of these files is excluded,
+        with the missing file named as the reason. Excluded people are marked, not removed,
+        so everyone still appears in cohort.tsv with their reason.
         """
         table = pd.read_csv(bids_dir / "participants.tsv", sep="\t")
 
@@ -168,8 +199,14 @@ class Cohort:
             subject.files["raw"] = eeg_folder / f"{sub_id}_task-{TASK}_eeg.vhdr"
             subject.files["events"] = eeg_folder / f"{sub_id}_task-{TASK}_events.tsv"
 
-            if not subject.files["raw"].exists():
-                subject.excluded = "no MSIT recording"
+            log_folder = bids_dir / "sourcedata" / sub_id / "logfiles"
+            subject.files["log_1"] = log_folder / f"{sub_id}_task-{TASK}_events_1.txt"
+            subject.files["log_2"] = log_folder / f"{sub_id}_task-{TASK}_events_2.txt"
+
+            for name, path in subject.files.items():
+                if not path.exists():
+                    subject.excluded = f"missing {name} file"
+                    break
 
             subjects.append(subject)
 
