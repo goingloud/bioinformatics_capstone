@@ -1,4 +1,5 @@
-"""Data model for the MSIT pipeline: one Subject per person, gathered into a Cohort(list of subjects).
+"""Data model for the MSIT pipeline: one Subject per person,
+gathered into a Cohort(list of subjects).
 
 A Subject knows
 -what results exist for a person
