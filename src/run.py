@@ -8,7 +8,7 @@ from subject import Cohort
 
 def __main__() -> None:
     mne.set_log_level("warning")  # MNE prints a lot at its default level
-    pyprep.setup_logging("info")  # PREP reports which channels it flags and why
+    pyprep.setup_logging("info")  # pyprep reports which channels it flags and why
     # download_dataset()
     cohort = Cohort.from_participants()
     # print(cohort.subjects[0].load("events"))

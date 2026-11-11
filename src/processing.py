@@ -2,7 +2,7 @@ from typing import Any
 
 import mne
 import pandas as pd
-from pyprep import PrepPipeline
+from pyprep import NoisyChannels
 
 # Settings
 MIN_RT_MS = 200  # faster responses are anticipations, not reactions (PEARL-Neuro thesis)
@@ -24,8 +24,9 @@ EVENT_ID = {"easy/valid": 1, "hard/valid": 2, "easy/invalid": 3, "hard/invalid":
 BREAK_GAP_S = 10.0  # normal gaps reach ~9 s (1 s digits + up to 8.14 s blank); breaks are longer
 BREAK_AFTER_TRIAL_S = 2.0  # break starts this long after the previous stimulus
 BREAK_BEFORE_TRIAL_S = 1.0  # and ends this long before the next one
+
 MIN_TRIALS = 30  # per condition; fewer and the person is excluded
-RANDOM_STATE = 466171092  # PREP's RANSAC, ICA and autoreject are random; fixed = identical reruns
+RANDOM_STATE = 466171092  # RANSAC, ICA and autoreject are random; fixed = identical reruns
 
 
 # Event codes in events.tsv (from task-msit_events.json). Note the padding spaces.
@@ -123,38 +124,58 @@ def clean(
     """Clean one person's recording and cut it into epochs around the valid trials.
 
     montage is the person's scanned electrode positions (subject.load_montage()).
-    Work in progress: steps 1-3 are done and the PREP-cleaned recording is returned;
+    Work in progress: steps 1-3 are done and the cleaned recording is returned;
     steps 4-9 are listed at the end.
     """
     # 1. Downsample to SFREQ. MNE low-passes below the new Nyquist (125 Hz) first,
     #    so nothing aliases. Trial onsets are in seconds, so they still line up.
     raw.resample(SFREQ)
 
-    # Label every trial and mark the breaks (see annotate()).
+    # Label every trial and mark the breaks).
     annotate(raw, trials)
 
     # 2. Restore FCz, the recording reference, and switch to an average reference.
     #    FCz is added as a flat channel; averaging gives it its real signal. This has to
-    #    happen before PREP, which would otherwise flag the flat FCz as a broken channel.
+    #    happen before the bad-channel checks, which would flag a flat FCz as broken.
     mne.add_reference_channels(raw, "FCz", copy=False)
     raw.set_montage(montage)  # the scanned positions include FCz
     raw.set_eeg_reference("average")
 
-    # 3. PREP: removes line noise at LINE_FREQS, finds bad channels (flat, noisy,
-    #    poorly correlated, unpredictable from neighbours), interpolates them, and sets a
-    #    robust average reference that bad channels can't contaminate. It works on a copy.
-    #    PREP doesn't high-pass the result; slow drifts are removed by the filters later.
-    #    reject_by_annotation="omit" keeps the BAD_break spans out of its channel checks.
-    prep_params = {"ref_chs": "eeg", "reref_chs": "eeg", "line_freqs": LINE_FREQS}
-    prep = PrepPipeline(
-        raw, prep_params, montage, random_state=RANDOM_STATE, reject_by_annotation="omit"
-    )
-    prep.fit()
-    raw = prep.raw
-    print(
-        f"PREP interpolated {prep.interpolated_channels}; still noisy {prep.still_noisy_channels}"
-    )
+    # 3. Remove line noise, then find and repair broken channels (see find_bad_channels()).
+    #    Interpolating rebuilds each bad channel from its neighbours; the average reference
+    #    is then redone, because the first one (step 2) included the bad channels.
+    raw.notch_filter(LINE_FREQS)
+    raw.info["bads"] = find_bad_channels(raw)
+    print(f"Bad channels, interpolated: {raw.info['bads']}")
+    raw.interpolate_bads()
+    raw.set_eeg_reference("average")
 
+    raw_ica = raw.copy().filter(l_freq=ICA_L_FREQ, h_freq=ICA_H_FREQ)
+
+    ica = mne.preprocessing.ICA(
+        n_components=ICA_N_COMPONENTS,
+        method="infomax",
+        fit_params=dict(extended=True),
+        max_iter="auto",
+        random_state=RANDOM_STATE,
+    )
+    ica.fit(raw_ica)
+
+    from mne_icalabel import label_components
+
+    result = label_components(raw_ica, ica, method="iclabel")
+    labels = result["labels"]  # label per component e.g., eye blink
+    probabilities = result["y_pred_proba"]  # how confident is the classifier (0-1)
+
+    exclude = []
+
+    for index, label in enumerate(labels):
+        if label in ICLABEL_REMOVE:
+            exclude.append(index)
+    ica.exclude = exclude
+    ica.plot_components()
+    print(f"ICA removing {len(exclude)} of {ica.n_components_}: {[labels[i] for i in exclude]}")
+    del raw_ica  # delete the copy its the same size as the recording so quite large
     # Still to write (see the plan):
     # 4. ICA copy: raw.copy().filter(ICA_L_FREQ, ICA_H_FREQ); fit extended Infomax ICA
     #    (ica.fit skips the BAD_break spans by default)
@@ -167,13 +188,32 @@ def clean(
     return raw
 
 
+def find_bad_channels(raw: mne.io.BaseRaw) -> list[str]:
+    """Find broken channels with pyprep, using the same kinds of check as the thesis.
+
+    The thesis used EEGLAB's clean_rawdata: flat signal, poor correlation with other
+    channels, and line noise. The pyprep equivalents are run here. pyprep's deviation
+    (overall amplitude) and PSD (band power) checks are left out on purpose: blinks make
+    the frontal channels large and slow, so those checks flag healthy frontal channels.
+    RANSAC handles blinks correctly, since neighbouring channels share them.
+    BAD_ spans (the breaks) are ignored.
+    """
+    noisy = NoisyChannels(raw, random_state=RANDOM_STATE, reject_by_annotation="omit")
+    noisy.find_bad_by_nan_flat()  # dead channels: flat or missing signal
+    noisy.find_bad_by_correlation()  # out of step with the others (also catches dropouts)
+    noisy.find_bad_by_hfnoise()  # unusually much high-frequency noise
+    noisy.find_bad_by_SNR()  # both of the above at once; needs them run first
+    noisy.find_bad_by_ransac()  # can't be predicted from its neighbours' signals
+    return [str(name) for name in noisy.get_bads()]  # pyprep gives numpy strings
+
+
 def annotate(raw: mne.io.BaseRaw, trials: pd.DataFrame) -> None:
     """Label each trial on the recording and mark the breaks as bad spans (edits raw).
 
     Each stimulus marker becomes "<condition>/<valid|invalid>", e.g. "hard/valid",
     replacing mne-bids' plain "stimulus". The "response" markers are kept. Stretches
     with no trials (before the first, after the last, and any gap over BREAK_GAP_S)
-    become "BAD_break", which PREP, ICA and plots know to skip.
+    become "BAD_break", which the bad-channel checks, ICA and plots know to skip.
     """
     # Annotation times count from orig_time, so shift by the recording's first sample
     # (0 for this dataset, but this keeps it correct in general).
@@ -215,11 +255,14 @@ def annotate(raw: mne.io.BaseRaw, trials: pd.DataFrame) -> None:
     )
 
     # Keep mne-bids' response markers; the trial labels replace its "stimulus" markers.
-    response_indices = []
-    for index, description in enumerate(raw.annotations.description):
-        if description == "response":
-            response_indices.append(index)
-    responses = raw.annotations[response_indices]
+    # (Copy and delete the rest rather than index)
+
+    responses = raw.annotations.copy()
+    not_responses = []
+    for index, description in enumerate(responses.description):
+        if description != "response":
+            not_responses.append(index)
+    responses.delete(not_responses)
 
     raw.set_annotations(responses + trial_annotations + break_annotations)
 

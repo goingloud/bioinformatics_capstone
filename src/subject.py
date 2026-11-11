@@ -124,7 +124,7 @@ class Subject:
             return read_task_log(path)
 
         if path.suffix == ".sfp":
-            return mne.channels.read_custom_montage(path)
+            return read_scanned_montage(path)
 
         if path.name.endswith("-raw.fif"):
             return mne.io.read_raw_fif(path, preload=True)
@@ -154,6 +154,31 @@ class Subject:
         if not isinstance(montage, mne.channels.DigMontage):
             raise TypeError(f"'coords' is a {type(montage).__name__}, not a montage")
         return montage
+
+
+def read_scanned_montage(path: Path) -> mne.channels.DigMontage:
+    """Read one person's scanned electrode positions (CapTrak .sfp), centred on the head.
+
+    The scanner's axes already point the way MNE expects (x right ear, y nose, z up),
+    but its origin sits about 4 cm below the centre of the head, and the file has no
+    nose/ear landmarks for MNE to fix that with. MNE treats (0, 0, 0) as the head's
+    centre when projecting electrodes onto scalp maps (and PREP's channel checks
+    assume the same), so an off-centre origin squashes every electrode toward the
+    middle. Fitting a sphere to the electrodes and moving its centre to (0, 0, 0)
+    puts them back where they belong.
+    """
+    montage = mne.channels.read_custom_montage(path, coord_frame="head")
+
+    # Fit a sphere to the electrode positions to find the head's centre.
+    info = mne.create_info(montage.ch_names, sfreq=1000.0, ch_types="eeg")
+    info.set_montage(montage)
+    _, centre, _ = mne.bem.fit_sphere_to_headshape(info, dig_kinds=("eeg",), units="m")
+
+    positions = montage.get_positions()["ch_pos"]
+    centred = {}
+    for name, position in positions.items():
+        centred[name] = position - centre
+    return mne.channels.make_dig_montage(ch_pos=centred, coord_frame="head")
 
 
 def read_task_log(path: Path) -> pd.DataFrame:
