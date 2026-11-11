@@ -1,60 +1,104 @@
 from typing import Any
 
+import mne
 import pandas as pd
+from pyprep import PrepPipeline
 
 # Settings
-MIN_RT_MS = 200  # faster responses are anticipations, not reactions (PEARL-Neuro thesis 3.7.5.1)
+MIN_RT_MS = 200  # faster responses are anticipations, not reactions (PEARL-Neuro thesis)
+
+SFREQ = 250.0  # resample to this first; ERPs are slow, and everything after runs ~4x faster
+LINE_FREQS = [50.0, 100.0]  # Polish mains and its harmonic below the new Nyquist (125 Hz)
+ERP_L_FREQ, ERP_H_FREQ = 0.1, 40.0  # band for the ERP data (thesis used 0.1-40 Hz)
+ICA_L_FREQ, ICA_H_FREQ = 1.0, 100.0  # band for the copy ICA is fitted on (what ICLabel expects)
+ICA_N_COMPONENTS = 30
+ICLABEL_REMOVE = ["eye blink", "muscle artifact", "heart beat", "line noise", "channel noise"]
+TMIN, TMAX = -0.2, 1.2  # epoch window in seconds (thesis)
+BASELINE = (-0.2, 0.0)
+# Trial labels written by annotate(); "/" makes them tags, so epochs["easy"] or
+# epochs["valid"] each select every matching label.
+EVENT_ID = {"easy/valid": 1, "hard/valid": 2, "easy/invalid": 3, "hard/invalid": 4}
+
+# Breaks: a gap between stimuli longer than BREAK_GAP_S is marked "BAD_break", leaving
+# room around the neighbouring trials so no epoch overlaps it (must exceed TMAX and -TMIN).
+BREAK_GAP_S = 10.0  # normal gaps reach ~9 s (1 s digits + up to 8.14 s blank); breaks are longer
+BREAK_AFTER_TRIAL_S = 2.0  # break starts this long after the previous stimulus
+BREAK_BEFORE_TRIAL_S = 1.0  # and ends this long before the next one
+MIN_TRIALS = 30  # per condition; fewer and the person is excluded
+RANDOM_STATE = 466171092  # PREP's RANSAC, ICA and autoreject are random; fixed = identical reruns
+
+
+# Event codes in events.tsv (from task-msit_events.json). Note the padding spaces.
+#   "S  1", "S  2", "S  3"  button 1, 2 or 3 pressed
+#   "S  4"                  hard trial (FS: flanker + Simon interference)
+#   "S  5"                  easy trial (00: control)
+#   "S 10"                  start of a break; has no trial_type, so it's ignored
+
+# Columns of the table match_trials() returns, in order.
+TRIAL_COLUMNS = [
+    "trial",  # 1-166, in the order shown
+    "onset",  # stimulus time in seconds from the start of the EEG recording
+    "condition",  # "easy" or "hard"
+    "digits",  # the three digits shown, e.g. "331"
+    "button_pressed",  # "1", "2" or "3"; empty if not exactly one response
+    "n_responses",  # how many buttons were pressed before the next stimulus
+    "rt_ms",  # reaction time in milliseconds; empty if not exactly one response
+    "response_correct",  # True if the odd digit's button was pressed
+    "valid",  # True if the trial passes every rule in eval_valid_trial()
+    "invalid_reason",  # why it failed, e.g. "wrong button"; empty if valid
+]
 
 
 def match_trials(
     events: pd.DataFrame,
     log_1: pd.DataFrame,
     log_2: pd.DataFrame,
-) -> list[dict[str, Any]]:
+) -> pd.DataFrame:
+    """Turn a person's event markers and task logs into one row per trial.
+
+    events comes from events.tsv (stimulus and response times on the EEG clock);
+    log_1 and log_2 are the two task-block logs (the digits shown). The two sources
+    are lined up by trial order, raising ValueError if their trial counts differ.
+    Columns are listed in TRIAL_COLUMNS.
     """
-    S 1	"Response: button no. 1"
-    S 2	"Response: button no. 2"
-    S 3	"Response: button no. 3"
-    S 4	"Trial from FS condition"
-    S 5	"Trial from 00 condition"
-    S 10	"Start of a break
-    """
+    # 1. Group the events into trials: each stimulus owns every response that
+    #    comes after it, up to the next stimulus.
     trials: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
-    # events.to_dict turns the table into a list where each row is a dictionary of shape:
-    #  {'onset': 428.003, 'duration': nan, 'event_type': 'S  4', 'trial_type': 'stimulus'}
     for row in events.to_dict("records"):
-        if row.get("trial_type") == "stimulus":
+        if row["trial_type"] == "stimulus":
             current = {
+                "trial": len(trials) + 1,
                 "onset": row["onset"],
                 "condition": easy_or_hard(row["event_type"]),
                 "responses": [],
             }
             trials.append(current)
-        elif (row["trial_type"] == "response") and (current is not None):
+        elif row["trial_type"] == "response" and current is not None:
             current["responses"].append(row)
 
-    # now a second loop over trials that works out
-    # -number of responses 0, 1, or more only 1 is valid
-    # -button which button was pressed "S 1 == 1" etc
-    # -rt_ms reaction time in milliseconds
+    # 2. Work out the response facts. Button and reaction time only make sense
+    #    when there was exactly one response.
     for trial in trials:
         trial["n_responses"] = len(trial["responses"])
         if trial["n_responses"] == 1:
-            trial["button_pressed"] = button_pressed(trial["responses"][0]["event_type"])
-            trial["rt_ms"] = round(1000 * (trial["responses"][0]["onset"] - trial["onset"]))
+            response = trial["responses"][0]
+            trial["button_pressed"] = button_pressed(response["event_type"])
+            trial["rt_ms"] = round(1000 * (response["onset"] - trial["onset"]))
         else:
-            trial["rt_ms"] = None
             trial["button_pressed"] = None
+            trial["rt_ms"] = None
 
-    logs = pd.concat([log_1, log_2])
+    # 3. Get the digits shown on each trial from the logs. Trial screens are the
+    #    "Picture" rows with a numeric code ("INT" and "break" screens aren't trials),
+    #    and zfill(3) restores the leading zeros the log dropped ("20" -> "020").
+    logs = pd.concat([log_1, log_2])  # block 1 then block 2, the order they were run
     digits: list[str] = []
-    for log in logs.to_dict("records"):
-        if log["Event Type"] == "Picture" and log["Code"].isdigit():
-            digits.append(log["Code"].zfill(3))
-        else:
-            pass
+    for row in logs.to_dict("records"):
+        if row["Event Type"] == "Picture" and row["Code"].isdigit():
+            digits.append(row["Code"].zfill(3))
 
+    # 4. Pair each trial with its digits by order, then score and judge it.
     if len(digits) != len(trials):
         raise ValueError(
             f"logs have {len(digits)} trials but events.tsv has {len(trials)}; can't line them up"
@@ -65,11 +109,119 @@ def match_trials(
         trial["invalid_reason"] = eval_valid_trial(trial)
         trial["valid"] = trial["invalid_reason"] is None
 
-    return trials
+    # 5. Build the table. Listing the columns drops the raw "responses" lists and
+    #    fixes the column order; "Int64" keeps reaction times as whole numbers even
+    #    though some are missing (plain int columns can't hold an empty value).
+    table = pd.DataFrame(trials, columns=TRIAL_COLUMNS)
+    table["rt_ms"] = table["rt_ms"].astype("Int64")
+    return table
 
 
-def clean():
-    pass
+def clean(
+    raw: mne.io.BaseRaw, trials: pd.DataFrame, montage: mne.channels.DigMontage
+) -> mne.io.BaseRaw:
+    """Clean one person's recording and cut it into epochs around the valid trials.
+
+    montage is the person's scanned electrode positions (subject.load_montage()).
+    Work in progress: steps 1-3 are done and the PREP-cleaned recording is returned;
+    steps 4-9 are listed at the end.
+    """
+    # 1. Downsample to SFREQ. MNE low-passes below the new Nyquist (125 Hz) first,
+    #    so nothing aliases. Trial onsets are in seconds, so they still line up.
+    raw.resample(SFREQ)
+
+    # Label every trial and mark the breaks (see annotate()).
+    annotate(raw, trials)
+
+    # 2. Restore FCz, the recording reference, and switch to an average reference.
+    #    FCz is added as a flat channel; averaging gives it its real signal. This has to
+    #    happen before PREP, which would otherwise flag the flat FCz as a broken channel.
+    mne.add_reference_channels(raw, "FCz", copy=False)
+    raw.set_montage(montage)  # the scanned positions include FCz
+    raw.set_eeg_reference("average")
+
+    # 3. PREP: removes line noise at LINE_FREQS, finds bad channels (flat, noisy,
+    #    poorly correlated, unpredictable from neighbours), interpolates them, and sets a
+    #    robust average reference that bad channels can't contaminate. It works on a copy.
+    #    PREP doesn't high-pass the result; slow drifts are removed by the filters later.
+    #    reject_by_annotation="omit" keeps the BAD_break spans out of its channel checks.
+    prep_params = {"ref_chs": "eeg", "reref_chs": "eeg", "line_freqs": LINE_FREQS}
+    prep = PrepPipeline(
+        raw, prep_params, montage, random_state=RANDOM_STATE, reject_by_annotation="omit"
+    )
+    prep.fit()
+    raw = prep.raw
+    print(
+        f"PREP interpolated {prep.interpolated_channels}; still noisy {prep.still_noisy_channels}"
+    )
+
+    # Still to write (see the plan):
+    # 4. ICA copy: raw.copy().filter(ICA_L_FREQ, ICA_H_FREQ); fit extended Infomax ICA
+    #    (ica.fit skips the BAD_break spans by default)
+    # 5. ICLabel: exclude components labelled in ICLABEL_REMOVE
+    # 6. raw.filter(ERP_L_FREQ, ERP_H_FREQ), then ica.apply(raw)
+    # 7. events, _ = mne.events_from_annotations(raw, event_id=EVENT_ID);
+    #    mne.Epochs(..., metadata=trials), then keep epochs["valid"]
+    # 8. autoreject for any remaining noisy trials
+    # 9. raise ValueError if either condition has fewer than MIN_TRIALS epochs
+    return raw
+
+
+def annotate(raw: mne.io.BaseRaw, trials: pd.DataFrame) -> None:
+    """Label each trial on the recording and mark the breaks as bad spans (edits raw).
+
+    Each stimulus marker becomes "<condition>/<valid|invalid>", e.g. "hard/valid",
+    replacing mne-bids' plain "stimulus". The "response" markers are kept. Stretches
+    with no trials (before the first, after the last, and any gap over BREAK_GAP_S)
+    become "BAD_break", which PREP, ICA and plots know to skip.
+    """
+    # Annotation times count from orig_time, so shift by the recording's first sample
+    # (0 for this dataset, but this keeps it correct in general).
+    orig_time = raw.annotations.orig_time
+    offset = raw.first_time if orig_time is not None else 0.0
+    onsets = list(trials["onset"])
+    recording_end = raw.times[-1]
+
+    # Trial labels
+    trial_labels = []
+    for row in trials.to_dict("records"):
+        validity = "valid" if row["valid"] else "invalid"
+        trial_labels.append(f"{row['condition']}/{validity}")
+    trial_annotations = mne.Annotations(
+        onset=[onset + offset for onset in onsets],
+        duration=0.0,
+        description=trial_labels,
+        orig_time=orig_time,
+    )
+
+    # Breaks: from the start to the first trial, every long gap, and the last trial to the end
+    spans = [(0.0, onsets[0] - BREAK_BEFORE_TRIAL_S)]
+    for previous, following in zip(onsets[:-1], onsets[1:], strict=True):
+        if following - previous > BREAK_GAP_S:
+            spans.append((previous + BREAK_AFTER_TRIAL_S, following - BREAK_BEFORE_TRIAL_S))
+    spans.append((onsets[-1] + BREAK_AFTER_TRIAL_S, recording_end))
+
+    break_onsets = []
+    break_durations = []
+    for start, end in spans:
+        if end > start:  # skip a span that has no length (e.g. a trial right at the start)
+            break_onsets.append(start + offset)
+            break_durations.append(end - start)
+    break_annotations = mne.Annotations(
+        onset=break_onsets,
+        duration=break_durations,
+        description="BAD_break",
+        orig_time=orig_time,
+    )
+
+    # Keep mne-bids' response markers; the trial labels replace its "stimulus" markers.
+    response_indices = []
+    for index, description in enumerate(raw.annotations.description):
+        if description == "response":
+            response_indices.append(index)
+    responses = raw.annotations[response_indices]
+
+    raw.set_annotations(responses + trial_annotations + break_annotations)
 
 
 def average():
@@ -81,6 +233,7 @@ def window_means():
 
 
 def easy_or_hard(event_type: str) -> str:
+    """Condition of a stimulus code: "S  5" is easy, "S  4" is hard."""
     if event_type == "S  5":
         return "easy"
     elif event_type == "S  4":
@@ -90,6 +243,7 @@ def easy_or_hard(event_type: str) -> str:
 
 
 def button_pressed(event_type: str) -> str:
+    """Button of a response code: "S  1" -> "1", and so on."""
     if event_type == "S  1":
         return "1"
     elif event_type == "S  2":
@@ -115,8 +269,8 @@ def eval_valid_trial(trial: dict[str, Any]) -> str | None:
     """Return why a trial can't be used, or None if it's valid.
 
     A valid trial has exactly one response, at least MIN_RT_MS after the stimulus,
-    on the correct button (PEARL-Neuro thesis 3.7.5.1). The response-count checks
-    come first: without exactly one response, rt_ms is None and can't be compared.
+    on the correct button (PEARL-Neuro thesis). The response-count checks
+    come first: without one response, rt_ms is None and can't be compared.
     """
     if trial["n_responses"] == 0:
         return "no response"

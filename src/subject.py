@@ -100,11 +100,12 @@ class Subject:
         self.files[name] = path
         return path
 
-    def load(self, name: str) -> SavedData:
+    def load(self, name: str) -> SavedData | mne.channels.DigMontage:
         """Read the file recorded as files[name] and return it.
 
         "raw" is the original recording, read through mne-bids so the dataset's channel
         and event information is attached. "events" is the dataset's events table.
+        "coords" is the person's scanned electrode positions, as an MNE montage.
         An Evoked file holding one condition comes back as a single Evoked;
         one holding several comes back as a list.
         """
@@ -121,6 +122,9 @@ class Subject:
 
         if path.suffix == ".txt":
             return read_task_log(path)
+
+        if path.suffix == ".sfp":
+            return mne.channels.read_custom_montage(path)
 
         if path.name.endswith("-raw.fif"):
             return mne.io.read_raw_fif(path, preload=True)
@@ -143,6 +147,13 @@ class Subject:
         if not isinstance(data, pd.DataFrame):
             raise TypeError(f"'{name}' is a {type(data).__name__}, not a table")
         return data
+
+    def load_montage(self) -> mne.channels.DigMontage:
+        """This person's scanned electrode positions (including FCz, the reference)."""
+        montage = self.load("coords")
+        if not isinstance(montage, mne.channels.DigMontage):
+            raise TypeError(f"'coords' is a {type(montage).__name__}, not a montage")
+        return montage
 
 
 def read_task_log(path: Path) -> pd.DataFrame:
@@ -186,6 +197,7 @@ class Cohort:
             "events"  stimulus and response times on the EEG clock, with condition codes
             "log_1"   task log for block 1: digits shown and buttons pressed (for scoring)
             "log_2"   task log for block 2
+            "coords"  electrode positions scanned at the session (CapTrak), including FCz
 
         This is the first screening step: anyone missing one of these files is excluded,
         with the missing file named as the reason. Excluded people are marked, not removed,
@@ -214,6 +226,8 @@ class Cohort:
             log_folder = bids_dir / "sourcedata" / sub_id / "logfiles"
             subject.files["log_1"] = log_folder / f"{sub_id}_task-{TASK}_events_1.txt"
             subject.files["log_2"] = log_folder / f"{sub_id}_task-{TASK}_events_2.txt"
+            coords_folder = bids_dir / "sourcedata" / sub_id / "coords"
+            subject.files["coords"] = coords_folder / f"{sub_id}_coords.sfp"
 
             for name, path in subject.files.items():
                 if not path.exists():

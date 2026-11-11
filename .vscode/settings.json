@@ -1,10 +1,6 @@
 {
   "python.defaultInterpreterPath": "${workspaceFolder}/.conda/bin/python",
-  "python.analysis.typeCheckingMode": "strict",
-  "python.analysis.diagnosticSeverityOverrides": {
-    // mne-bids ships no type information; nothing in our code can fix that
-    "reportMissingTypeStubs": "none"
-  },
+  "python.analysis.typeCheckingMode": "standard",
   "[python]": {
     "editor.defaultFormatter": "charliermarsh.ruff",
     "editor.formatOnSave": true,
