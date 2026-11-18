@@ -2,6 +2,7 @@ from typing import Any
 
 import mne
 import pandas as pd
+from autoreject import AutoReject
 from pyprep import NoisyChannels
 
 # Settings
@@ -162,11 +163,15 @@ def clean(
         max_iter="auto",
         random_state=RANDOM_STATE,
     )
-    ica.fit(raw_ica)
+    ica.fit(raw_ica)  # skips the BAD_break spans by default
 
     from mne_icalabel import label_components
 
-    result = label_components(raw_ica, ica, method="iclabel")
+    # ICLabel reads the whole recording, breaks included (blinks, movement), which skews
+    # its features towards artifact. Hand it a copy with the BAD_break spans cut out.
+    task_data = raw_ica.get_data(reject_by_annotation="omit")
+    raw_ica_task = mne.io.RawArray(task_data, raw_ica.info)
+    result = label_components(raw_ica_task, ica, method="iclabel")
     labels = result["labels"]  # label per component e.g., eye blink
     probabilities = result["y_pred_proba"]  # how sure ICLabel is of each label (0-1)
 
@@ -179,21 +184,50 @@ def clean(
     print(f"ICA removing {len(exclude)} of {ica.n_components_}: {[labels[i] for i in exclude]}")
 
     ica.plot_components(picks=ica.exclude)
-    ica.plot_properties(raw_ica, picks=ica.exclude)
-    ica.plot_sources(raw_ica, show_scrollbars=True)
+    ica.plot_properties(raw_ica_task, picks=ica.exclude)  # same data ICLabel classified
+    ica.plot_sources(raw_ica, show_scrollbars=True)  # full recording, breaks shaded
     ica.plot_overlay(raw_ica, exclude=ica.exclude)
 
-    del raw_ica  # delete the copy its the same size as the recording so quite large
+    del raw_ica, raw_ica_task  # both copies are about the size of the recording
 
     raw.filter(l_freq=ERP_L_FREQ, h_freq=ERP_H_FREQ)
     ica.apply(raw)
 
+    events, event_id = mne.events_from_annotations(raw, event_id=EVENT_ID)
+    assert len(events) == len(trials), f"{len(events)} events vs {len(trials)} trials"
+
+    epochs = mne.Epochs(
+        raw,
+        events,
+        event_id=event_id,
+        tmin=TMIN,
+        tmax=TMAX,
+        baseline=BASELINE,
+        # attaches one row of trials table to each epoch so if an epoch is dropped its row goes with it
+        # lets me do things like select epochs['condition == "hard"']
+        metadata=trials.reset_index(drop=True),
+        reject_by_annotation=True,  # drop any annotation that overlaps a bad break span
+        preload=True,  # put the data in memory for autoreject
+    )
+    epochs = epochs["valid"]  # keeps both easy/valid and hard/valid
+
+    ar = AutoReject(random_state=RANDOM_STATE, n_jobs=-1)
+    epochs_before = epochs.copy()
+    epochs, reject_log = ar.fit_transform(epochs, return_log=True)
+
+    dropped = epochs_before.metadata.loc[reject_log.bad_epochs, "condition"].value_counts()
+    print(
+        f"autoreject dropped {reject_log.bad_epochs.sum()} of {len(reject_log.bad_epochs)}: {dict(dropped)}"
+    )
+
+    for condition in ("easy", "hard"):
+        n = len(epochs[condition])
+        if n < MIN_TRIALS:
+            raise ValueError(f"only {n} {condition} epochs left after cleaning (need {MIN_TRIALS})")
     # Still to write (see the plan):
-    # 7. events, _ = mne.events_from_annotations(raw, event_id=EVENT_ID);
-    #    mne.Epochs(..., metadata=trials), then keep epochs["valid"]
     # 8. autoreject for any remaining noisy trials
     # 9. raise ValueError if either condition has fewer than MIN_TRIALS epochs
-    return raw
+    return epochs
 
 
 def find_bad_channels(raw: mne.io.BaseRaw) -> list[str]:

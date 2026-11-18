@@ -19,6 +19,7 @@ def __main__() -> None:
     print(trials)
 
     epochs = processing.clean(subject.load("raw"), trials, subject.load_montage())
+    print(epochs)
 
 
 # for subject in cohort.subjects:
