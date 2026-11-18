@@ -13,6 +13,9 @@ ERP_L_FREQ, ERP_H_FREQ = 0.1, 40.0  # band for the ERP data (thesis used 0.1-40 
 ICA_L_FREQ, ICA_H_FREQ = 1.0, 100.0  # band for the copy ICA is fitted on (what ICLabel expects)
 ICA_N_COMPONENTS = 30
 ICLABEL_REMOVE = ["eye blink", "muscle artifact", "heart beat", "line noise", "channel noise"]
+# Only remove a component when ICLabel is at least this sure of its label; below it the
+# component likely still carries brain signal (0.9 is the best pipeline in Delorme 2023).
+ICLABEL_MIN_PROBABILITY = 0.9
 TMIN, TMAX = -0.2, 1.2  # epoch window in seconds (thesis)
 BASELINE = (-0.2, 0.0)
 # Trial labels written by annotate(); "/" makes them tags, so epochs["easy"] or
@@ -165,22 +168,27 @@ def clean(
 
     result = label_components(raw_ica, ica, method="iclabel")
     labels = result["labels"]  # label per component e.g., eye blink
-    probabilities = result["y_pred_proba"]  # how confident is the classifier (0-1)
+    probabilities = result["y_pred_proba"]  # how sure ICLabel is of each label (0-1)
 
     exclude = []
 
     for index, label in enumerate(labels):
-        if label in ICLABEL_REMOVE:
+        if label in ICLABEL_REMOVE and probabilities[index] >= ICLABEL_MIN_PROBABILITY:
             exclude.append(index)
     ica.exclude = exclude
-    ica.plot_components()
     print(f"ICA removing {len(exclude)} of {ica.n_components_}: {[labels[i] for i in exclude]}")
+
+    ica.plot_components(picks=ica.exclude)
+    ica.plot_properties(raw_ica, picks=ica.exclude)
+    ica.plot_sources(raw_ica, show_scrollbars=True)
+    ica.plot_overlay(raw_ica, exclude=ica.exclude)
+
     del raw_ica  # delete the copy its the same size as the recording so quite large
+
+    raw.filter(l_freq=ERP_L_FREQ, h_freq=ERP_H_FREQ)
+    ica.apply(raw)
+
     # Still to write (see the plan):
-    # 4. ICA copy: raw.copy().filter(ICA_L_FREQ, ICA_H_FREQ); fit extended Infomax ICA
-    #    (ica.fit skips the BAD_break spans by default)
-    # 5. ICLabel: exclude components labelled in ICLABEL_REMOVE
-    # 6. raw.filter(ERP_L_FREQ, ERP_H_FREQ), then ica.apply(raw)
     # 7. events, _ = mne.events_from_annotations(raw, event_id=EVENT_ID);
     #    mne.Epochs(..., metadata=trials), then keep epochs["valid"]
     # 8. autoreject for any remaining noisy trials
