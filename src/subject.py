@@ -60,6 +60,7 @@ class Subject:
     # field(default_factory=dict) gives each Subject its own new empty dict.
     # (Writing "= {}" would make every Subject share one dict.)
     erp_measures: dict[str, float] = field(default_factory=dict)  # measure name -> mean voltage
+    qc: dict[str, int] = field(default_factory=dict)  # cleaning counts, e.g. n_bad_channels
     files: dict[str, Path] = field(default_factory=dict)  # name -> path; use save() and load()
 
     def save(self, name: str, obj: SavedData) -> Path:
@@ -162,7 +163,7 @@ def read_scanned_montage(path: Path) -> mne.channels.DigMontage:
     The scanner's axes already point the way MNE expects (x right ear, y nose, z up),
     but its origin sits about 4 cm below the centre of the head, and the file has no
     nose/ear landmarks for MNE to fix that with. MNE treats (0, 0, 0) as the head's
-    centre when projecting electrodes onto scalp maps (and PREP's channel checks
+    centre when projecting electrodes onto scalp maps (and pyprep's channel checks
     assume the same), so an off-centre origin squashes every electrode toward the
     middle. Fitting a sphere to the electrodes and moving its centre to (0, 0, 0)
     puts them back where they belong.
@@ -277,9 +278,10 @@ class Cohort:
     def save(self, path: Path = DERIVATIVES_DIR / "cohort.tsv") -> Path:
         """Write one row per subject to a TSV and return its path.
 
-        Columns are the subject's details, then one "erp_<name>" column per ERP measure
-        and one "file_<name>" column per file. A subject missing a measure or file gets
-        an empty cell. Only file paths are written, not the EEG itself.
+        Columns are the subject's details, then one "erp_<name>" column per ERP measure,
+        one "qc_<name>" column per cleaning count and one "file_<name>" column per file.
+        A subject missing a measure or file gets an empty cell. Only file paths are
+        written, not the EEG itself.
         """
         rows: list[dict[str, Any]] = []
         for subject in self.subjects:
@@ -292,6 +294,8 @@ class Cohort:
             }
             for measure, value in subject.erp_measures.items():
                 row["erp_" + measure] = value
+            for count_name, count in subject.qc.items():
+                row["qc_" + count_name] = count
             for file_name, file_path in subject.files.items():
                 row["file_" + file_name] = file_path
             rows.append(row)
@@ -325,6 +329,9 @@ class Cohort:
                 if column.startswith("erp_"):
                     measure = column[len("erp_") :]
                     subject.erp_measures[measure] = value
+                elif column.startswith("qc_"):
+                    count_name = column[len("qc_") :]
+                    subject.qc[count_name] = int(value)  # read back as float if any cell is empty
                 elif column.startswith("file_"):
                     file_name = column[len("file_") :]
                     subject.files[file_name] = Path(value)

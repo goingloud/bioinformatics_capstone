@@ -3,6 +3,7 @@ from typing import Any
 import mne
 import pandas as pd
 from autoreject import AutoReject
+from mne_icalabel import label_components
 from pyprep import NoisyChannels
 
 # Settings
@@ -63,7 +64,7 @@ def match_trials(
 
     events comes from events.tsv (stimulus and response times on the EEG clock);
     log_1 and log_2 are the two task-block logs (the digits shown). The two sources
-    are lined up by trial order, raising ValueError if their trial counts differ.
+    are lined up by trial order, raising Excluded if their trial counts differ.
     Columns are listed in TRIAL_COLUMNS.
     """
     # 1. Group the events into trials: each stimulus owns every response that
@@ -105,7 +106,7 @@ def match_trials(
 
     # 4. Pair each trial with its digits by order, then score and judge it.
     if len(digits) != len(trials):
-        raise ValueError(
+        raise Excluded(
             f"logs have {len(digits)} trials but events.tsv has {len(trials)}; can't line them up"
         )
     for trial, shown in zip(trials, digits, strict=True):
@@ -122,38 +123,87 @@ def match_trials(
     return table
 
 
+class Excluded(Exception):
+    """A person fails one of the study's inclusion rules (e.g. too few clean trials).
+
+    Raised for deliberate exclusions only, so the cohort loop can record the reason and
+    move on, while real bugs (KeyError, a typo) still stop the run.
+    """
+
+
 def clean(
-    raw: mne.io.BaseRaw, trials: pd.DataFrame, montage: mne.channels.DigMontage
-) -> mne.io.BaseRaw:
-    """Clean one person's recording and cut it into epochs around the valid trials.
+    raw: mne.io.BaseRaw,
+    trials: pd.DataFrame,
+    montage: mne.channels.DigMontage,
+    plot: bool = False,
+) -> tuple[mne.Epochs, dict[str, int]]:
+    """Clean one person's recording and return epochs around the valid trials.
 
     montage is the person's scanned electrode positions (subject.load_montage()).
-    Work in progress: steps 1-3 are done and the cleaned recording is returned;
-    steps 4-9 are listed at the end.
+    plot=True opens the ICA inspection figures; leave it off for batch runs.
+    Also returns quality-control counts for the methods section (see Subject.qc).
+    Raises Excluded if either condition ends up with fewer than MIN_TRIALS epochs.
+    """
+    bad_channels = preprocess(raw, trials, montage)
+    removed = remove_artifacts(raw, plot)
+    epochs = make_epochs(raw, trials)
+    n_valid = len(epochs)
+    epochs = reject_bad_epochs(epochs)
+
+    qc = {
+        "n_bad_channels": len(bad_channels),
+        "n_ica_removed": len(removed),
+        "n_epochs_valid": n_valid,
+        "n_epochs_rejected": n_valid - len(epochs),
+        "n_epochs_easy": len(epochs["easy"]),
+        "n_epochs_hard": len(epochs["hard"]),
+    }
+    for condition in ("easy", "hard"):
+        n = qc[f"n_epochs_{condition}"]
+        if n < MIN_TRIALS:
+            raise Excluded(f"only {n} {condition} epochs left after cleaning (need {MIN_TRIALS})")
+    return epochs, qc
+
+
+def preprocess(
+    raw: mne.io.BaseRaw, trials: pd.DataFrame, montage: mne.channels.DigMontage
+) -> list[str]:
+    """Resample, annotate, re-reference and repair broken channels (edits raw).
+
+    Returns the names of the channels that were found bad and interpolated.
     """
     # 1. Downsample to SFREQ. MNE low-passes below the new Nyquist (125 Hz) first,
     #    so nothing aliases. Trial onsets are in seconds, so they still line up.
     raw.resample(SFREQ)
 
-    # Label every trial and mark the breaks).
+    # 2. Label every trial and mark the breaks.
     annotate(raw, trials)
 
-    # 2. Restore FCz, the recording reference, and switch to an average reference.
+    # 3. Restore FCz, the recording reference, and switch to an average reference.
     #    FCz is added as a flat channel; averaging gives it its real signal. This has to
     #    happen before the bad-channel checks, which would flag a flat FCz as broken.
     mne.add_reference_channels(raw, "FCz", copy=False)
     raw.set_montage(montage)  # the scanned positions include FCz
     raw.set_eeg_reference("average")
 
-    # 3. Remove line noise, then find and repair broken channels (see find_bad_channels()).
+    # 4. Remove line noise, then find and repair broken channels (see find_bad_channels()).
     #    Interpolating rebuilds each bad channel from its neighbours; the average reference
-    #    is then redone, because the first one (step 2) included the bad channels.
+    #    is then redone, because the first one (step 3) included the bad channels.
     raw.notch_filter(LINE_FREQS)
-    raw.info["bads"] = find_bad_channels(raw)
-    print(f"Bad channels, interpolated: {raw.info['bads']}")
+    bad_channels = find_bad_channels(raw)
+    print(f"Bad channels, interpolated: {bad_channels}")
+    raw.info["bads"] = bad_channels
     raw.interpolate_bads()
     raw.set_eeg_reference("average")
+    return bad_channels
 
+
+def remove_artifacts(raw: mne.io.BaseRaw, plot: bool = False) -> list[str]:
+    """Filter raw to the ERP band and remove blink/muscle/etc. components with ICA (edits raw).
+
+    ICA is fitted on a 1-100 Hz copy (what ICLabel expects), then applied to the
+    ERP-band recording. Returns the ICLabel labels of the components removed.
+    """
     raw_ica = raw.copy().filter(l_freq=ICA_L_FREQ, h_freq=ICA_H_FREQ)
 
     ica = mne.preprocessing.ICA(
@@ -165,8 +215,6 @@ def clean(
     )
     ica.fit(raw_ica)  # skips the BAD_break spans by default
 
-    from mne_icalabel import label_components
-
     # ICLabel reads the whole recording, breaks included (blinks, movement), which skews
     # its features towards artifact. Hand it a copy with the BAD_break spans cut out.
     task_data = raw_ica.get_data(reject_by_annotation="omit")
@@ -176,23 +224,26 @@ def clean(
     probabilities = result["y_pred_proba"]  # how sure ICLabel is of each label (0-1)
 
     exclude = []
-
     for index, label in enumerate(labels):
         if label in ICLABEL_REMOVE and probabilities[index] >= ICLABEL_MIN_PROBABILITY:
             exclude.append(index)
     ica.exclude = exclude
-    print(f"ICA removing {len(exclude)} of {ica.n_components_}: {[labels[i] for i in exclude]}")
+    removed = [labels[i] for i in exclude]
+    print(f"ICA removing {len(exclude)} of {ica.n_components_}: {removed}")
 
-    ica.plot_components(picks=ica.exclude)
-    ica.plot_properties(raw_ica_task, picks=ica.exclude)  # same data ICLabel classified
-    ica.plot_sources(raw_ica, show_scrollbars=True)  # full recording, breaks shaded
-    ica.plot_overlay(raw_ica, exclude=ica.exclude)
-
-    del raw_ica, raw_ica_task  # both copies are about the size of the recording
+    if plot:
+        ica.plot_components(picks=ica.exclude)
+        ica.plot_properties(raw_ica_task, picks=ica.exclude)  # same data ICLabel classified
+        ica.plot_sources(raw_ica, show_scrollbars=True)  # full recording, breaks shaded
+        ica.plot_overlay(raw_ica, exclude=ica.exclude)
 
     raw.filter(l_freq=ERP_L_FREQ, h_freq=ERP_H_FREQ)
     ica.apply(raw)
+    return removed
 
+
+def make_epochs(raw: mne.io.BaseRaw, trials: pd.DataFrame) -> mne.Epochs:
+    """Cut raw into baseline-corrected epochs around the valid trials, with trials as metadata."""
     events, event_id = mne.events_from_annotations(raw, event_id=EVENT_ID)
     assert len(events) == len(trials), f"{len(events)} events vs {len(trials)} trials"
 
@@ -203,30 +254,24 @@ def clean(
         tmin=TMIN,
         tmax=TMAX,
         baseline=BASELINE,
-        # attaches one row of trials table to each epoch so if an epoch is dropped its row goes with it
-        # lets me do things like select epochs['condition == "hard"']
+        # attaches one row of trials table to each epoch so if an epoch is dropped its row
+        # goes with it; lets me do things like select epochs['condition == "hard"']
         metadata=trials.reset_index(drop=True),
-        reject_by_annotation=True,  # drop any annotation that overlaps a bad break span
+        reject_by_annotation=True,  # drop any epoch that overlaps a BAD_break span
         preload=True,  # put the data in memory for autoreject
     )
-    epochs = epochs["valid"]  # keeps both easy/valid and hard/valid
+    return epochs["valid"]  # keeps both easy/valid and hard/valid
 
+
+def reject_bad_epochs(epochs: mne.Epochs) -> mne.Epochs:
+    """Repair or drop the remaining noisy epochs with autoreject."""
     ar = AutoReject(random_state=RANDOM_STATE, n_jobs=-1)
-    epochs_before = epochs.copy()
+    metadata_before = epochs.metadata  # only the metadata is needed, not a copy of the data
     epochs, reject_log = ar.fit_transform(epochs, return_log=True)
 
-    dropped = epochs_before.metadata.loc[reject_log.bad_epochs, "condition"].value_counts()
-    print(
-        f"autoreject dropped {reject_log.bad_epochs.sum()} of {len(reject_log.bad_epochs)}: {dict(dropped)}"
-    )
-
-    for condition in ("easy", "hard"):
-        n = len(epochs[condition])
-        if n < MIN_TRIALS:
-            raise ValueError(f"only {n} {condition} epochs left after cleaning (need {MIN_TRIALS})")
-    # Still to write (see the plan):
-    # 8. autoreject for any remaining noisy trials
-    # 9. raise ValueError if either condition has fewer than MIN_TRIALS epochs
+    dropped = metadata_before.loc[reject_log.bad_epochs, "condition"].value_counts()
+    n_dropped, n_total = reject_log.bad_epochs.sum(), len(reject_log.bad_epochs)
+    print(f"autoreject dropped {n_dropped} of {n_total}: {dict(dropped)}")
     return epochs
 
 
