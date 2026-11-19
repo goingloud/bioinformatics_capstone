@@ -2,7 +2,7 @@ from typing import Any
 
 import mne
 import pandas as pd
-from autoreject import AutoReject
+from autoreject import AutoReject, RejectLog
 from mne_icalabel import label_components
 from pyprep import NoisyChannels
 
@@ -135,34 +135,41 @@ def clean(
     raw: mne.io.BaseRaw,
     trials: pd.DataFrame,
     montage: mne.channels.DigMontage,
-    plot: bool = False,
 ) -> tuple[mne.Epochs, dict[str, int]]:
     """Clean one person's recording and return epochs around the valid trials.
 
     montage is the person's scanned electrode positions (subject.load_montage()).
-    plot=True opens the ICA inspection figures; leave it off for batch runs.
     Also returns quality-control counts for the methods section (see Subject.qc).
     Raises Excluded if either condition ends up with fewer than MIN_TRIALS epochs.
+    notebooks/demo.ipynb runs these same steps one at a time, with figures.
     """
     bad_channels = preprocess(raw, trials, montage)
-    removed = remove_artifacts(raw, plot)
+    ica, _ = fit_ica(raw)
+    apply_ica(raw, ica)
     epochs = make_epochs(raw, trials)
     n_valid = len(epochs)
-    epochs = reject_bad_epochs(epochs)
+    epochs, _ = reject_bad_epochs(epochs)
 
-    qc = {
-        "n_bad_channels": len(bad_channels),
-        "n_ica_removed": len(removed),
-        "n_epochs_valid": n_valid,
-        "n_epochs_rejected": n_valid - len(epochs),
-        "n_epochs_easy": len(epochs["easy"]),
-        "n_epochs_hard": len(epochs["hard"]),
-    }
+    qc = quality_counts(bad_channels, ica, n_valid, epochs)
     for condition in ("easy", "hard"):
         n = qc[f"n_epochs_{condition}"]
         if n < MIN_TRIALS:
             raise Excluded(f"only {n} {condition} epochs left after cleaning (need {MIN_TRIALS})")
     return epochs, qc
+
+
+def quality_counts(
+    bad_channels: list[str], ica: mne.preprocessing.ICA, n_valid: int, epochs: mne.Epochs
+) -> dict[str, int]:
+    """How much each cleaning step changed: the numbers a methods section reports."""
+    return {
+        "n_bad_channels": len(bad_channels),
+        "n_ica_removed": len(ica.exclude),
+        "n_epochs_valid": n_valid,
+        "n_epochs_rejected": n_valid - len(epochs),
+        "n_epochs_easy": len(epochs["easy"]),
+        "n_epochs_hard": len(epochs["hard"]),
+    }
 
 
 def preprocess(
@@ -198,11 +205,13 @@ def preprocess(
     return bad_channels
 
 
-def remove_artifacts(raw: mne.io.BaseRaw, plot: bool = False) -> list[str]:
-    """Filter raw to the ERP band and remove blink/muscle/etc. components with ICA (edits raw).
+def fit_ica(raw: mne.io.BaseRaw) -> tuple[mne.preprocessing.ICA, mne.io.BaseRaw]:
+    """Fit ICA and mark the artifact components ICLabel is sure about (raw is not changed).
 
-    ICA is fitted on a 1-100 Hz copy (what ICLabel expects), then applied to the
-    ERP-band recording. Returns the ICLabel labels of the components removed.
+    ICA is fitted on a 1-100 Hz copy, the band ICLabel was trained on. Components
+    labelled as one of ICLABEL_REMOVE with at least ICLABEL_MIN_PROBABILITY are put in
+    ica.exclude. Also returns that filtered copy with the breaks cut out, which is what
+    ICLabel classified and what the ICA plots should be drawn from.
     """
     raw_ica = raw.copy().filter(l_freq=ICA_L_FREQ, h_freq=ICA_H_FREQ)
 
@@ -228,18 +237,14 @@ def remove_artifacts(raw: mne.io.BaseRaw, plot: bool = False) -> list[str]:
         if label in ICLABEL_REMOVE and probabilities[index] >= ICLABEL_MIN_PROBABILITY:
             exclude.append(index)
     ica.exclude = exclude
-    removed = [labels[i] for i in exclude]
-    print(f"ICA removing {len(exclude)} of {ica.n_components_}: {removed}")
+    print(f"ICA removing {len(exclude)} of {ica.n_components_}: {[labels[i] for i in exclude]}")
+    return ica, raw_ica_task
 
-    if plot:
-        ica.plot_components(picks=ica.exclude)
-        ica.plot_properties(raw_ica_task, picks=ica.exclude)  # same data ICLabel classified
-        ica.plot_sources(raw_ica, show_scrollbars=True)  # full recording, breaks shaded
-        ica.plot_overlay(raw_ica, exclude=ica.exclude)
 
+def apply_ica(raw: mne.io.BaseRaw, ica: mne.preprocessing.ICA) -> None:
+    """Filter raw to the ERP band, then remove the components in ica.exclude (edits raw)."""
     raw.filter(l_freq=ERP_L_FREQ, h_freq=ERP_H_FREQ)
     ica.apply(raw)
-    return removed
 
 
 def make_epochs(raw: mne.io.BaseRaw, trials: pd.DataFrame) -> mne.Epochs:
@@ -263,8 +268,11 @@ def make_epochs(raw: mne.io.BaseRaw, trials: pd.DataFrame) -> mne.Epochs:
     return epochs["valid"]  # keeps both easy/valid and hard/valid
 
 
-def reject_bad_epochs(epochs: mne.Epochs) -> mne.Epochs:
-    """Repair or drop the remaining noisy epochs with autoreject."""
+def reject_bad_epochs(epochs: mne.Epochs) -> tuple[mne.Epochs, RejectLog]:
+    """Repair or drop the remaining noisy epochs with autoreject.
+
+    Also returns autoreject's log of which channels it interpolated or rejected per epoch.
+    """
     ar = AutoReject(random_state=RANDOM_STATE, n_jobs=-1)
     metadata_before = epochs.metadata  # only the metadata is needed, not a copy of the data
     epochs, reject_log = ar.fit_transform(epochs, return_log=True)
@@ -272,7 +280,7 @@ def reject_bad_epochs(epochs: mne.Epochs) -> mne.Epochs:
     dropped = metadata_before.loc[reject_log.bad_epochs, "condition"].value_counts()
     n_dropped, n_total = reject_log.bad_epochs.sum(), len(reject_log.bad_epochs)
     print(f"autoreject dropped {n_dropped} of {n_total}: {dict(dropped)}")
-    return epochs
+    return epochs, reject_log
 
 
 def find_bad_channels(raw: mne.io.BaseRaw) -> list[str]:

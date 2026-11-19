@@ -18,7 +18,7 @@ def main() -> None:
     )
     print(trials)
 
-    epochs, qc = processing.clean(subject.load("raw"), trials, subject.load_montage(), plot=True)
+    epochs, qc = processing.clean(subject.load("raw"), trials, subject.load_montage())
     print(epochs)
     print(qc)
 
