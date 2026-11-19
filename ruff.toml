@@ -12,3 +12,7 @@ select = [
 
 [format]
 quote-style = "double"
+
+[lint.per-file-ignores]
+# Notebooks set up sys.path before importing the project's modules
+"*.ipynb" = ["E402"]

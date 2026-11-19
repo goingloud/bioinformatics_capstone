@@ -149,6 +149,13 @@ class Subject:
             raise TypeError(f"'{name}' is a {type(data).__name__}, not a table")
         return data
 
+    def load_raw(self) -> mne.io.BaseRaw:
+        """Like load("raw"), but promises a recording, so type checkers know what comes back."""
+        raw = self.load("raw")
+        if not isinstance(raw, mne.io.BaseRaw):
+            raise TypeError(f"'raw' is a {type(raw).__name__}, not a recording")
+        return raw
+
     def load_montage(self) -> mne.channels.DigMontage:
         """This person's scanned electrode positions (including FCz, the reference)."""
         montage = self.load("coords")
@@ -173,7 +180,7 @@ def read_scanned_montage(path: Path) -> mne.channels.DigMontage:
     # Fit a sphere to the electrode positions to find the head's centre.
     info = mne.create_info(montage.ch_names, sfreq=1000.0, ch_types="eeg")
     info.set_montage(montage)
-    _, centre, _ = mne.bem.fit_sphere_to_headshape(info, dig_kinds=("eeg",), units="m")
+    _, centre, _ = mne.bem.fit_sphere_to_headshape(info, dig_kinds="eeg", units="m")
 
     positions = montage.get_positions()["ch_pos"]
     centred = {}

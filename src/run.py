@@ -18,7 +18,7 @@ def main() -> None:
     )
     print(trials)
 
-    epochs, qc = processing.clean(subject.load("raw"), trials, subject.load_montage())
+    epochs, qc = processing.clean(subject.load_raw(), trials, subject.load_montage())
     print(epochs)
     print(qc)
 
@@ -27,7 +27,7 @@ def main() -> None:
 #    try:
 #       trials = processing.match_trials(subject.load("events"))
 #            subject.save("trials", trials)
-#            raw, montage = subject.load("raw"), subject.load_montage()
+#            raw, montage = subject.load_raw(), subject.load_montage()
 #            epochs, subject.qc = processing.clean(raw, trials, montage)
 #            subject.save("epochs", epochs)
 #            evoked = processing.average(epochs)

@@ -196,7 +196,7 @@ def preprocess(
     # 4. Remove line noise, then find and repair broken channels (see find_bad_channels()).
     #    Interpolating rebuilds each bad channel from its neighbours; the average reference
     #    is then redone, because the first one (step 3) included the bad channels.
-    raw.notch_filter(LINE_FREQS)
+    raw.notch_filter(LINE_FREQS)  # pyright: ignore[reportArgumentType] (MNE hint omits lists)
     bad_channels = find_bad_channels(raw)
     print(f"Bad channels, interpolated: {bad_channels}")
     raw.info["bads"] = bad_channels
@@ -227,7 +227,8 @@ def fit_ica(raw: mne.io.BaseRaw) -> tuple[mne.preprocessing.ICA, mne.io.BaseRaw]
     # ICLabel reads the whole recording, breaks included (blinks, movement), which skews
     # its features towards artifact. Hand it a copy with the BAD_break spans cut out.
     task_data = raw_ica.get_data(reject_by_annotation="omit")
-    raw_ica_task = mne.io.RawArray(task_data, raw_ica.info)
+    # get_data only returns a tuple with return_times=True, which isn't used here
+    raw_ica_task = mne.io.RawArray(task_data, raw_ica.info)  # pyright: ignore[reportArgumentType]
     result = label_components(raw_ica_task, ica, method="iclabel")
     labels = result["labels"]  # label per component e.g., eye blink
     probabilities = result["y_pred_proba"]  # how sure ICLabel is of each label (0-1)
@@ -249,7 +250,8 @@ def apply_ica(raw: mne.io.BaseRaw, ica: mne.preprocessing.ICA) -> None:
 
 def make_epochs(raw: mne.io.BaseRaw, trials: pd.DataFrame) -> mne.Epochs:
     """Cut raw into baseline-corrected epochs around the valid trials, with trials as metadata."""
-    events, event_id = mne.events_from_annotations(raw, event_id=EVENT_ID)
+    # MNE's hint says str, but a dict is the documented way to pick event codes
+    events, event_id = mne.events_from_annotations(raw, event_id=EVENT_ID)  # pyright: ignore[reportArgumentType]
     assert len(events) == len(trials), f"{len(events)} events vs {len(trials)} trials"
 
     epochs = mne.Epochs(
@@ -275,6 +277,7 @@ def reject_bad_epochs(epochs: mne.Epochs) -> tuple[mne.Epochs, RejectLog]:
     """
     ar = AutoReject(random_state=RANDOM_STATE, n_jobs=-1)
     metadata_before = epochs.metadata  # only the metadata is needed, not a copy of the data
+    assert metadata_before is not None  # make_epochs() always attaches the trials table
     epochs, reject_log = ar.fit_transform(epochs, return_log=True)
 
     dropped = metadata_before.loc[reject_log.bad_epochs, "condition"].value_counts()
