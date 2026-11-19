@@ -24,6 +24,19 @@ BASELINE = (-0.2, 0.0)
 # epochs["valid"] each select every matching label.
 EVENT_ID = {"easy/valid": 1, "hard/valid": 2, "easy/invalid": 3, "hard/invalid": 4}
 
+# ERP measures: mean voltage over a group of channels and a time window (seconds).
+# Windows and centre electrodes are the thesis's (Dzianok 2023: N2 at Cz, P3 and LSP at
+# Pz). Each centre is widened to it and its 6 nearest neighbours (20-29 mm away), which
+# averages out noise and any one interpolated channel. Use ["Cz"] / ["Pz"] to match the
+# thesis exactly.
+CZ_ROI = ["Cz", "FCC1h", "FCC2h", "CCP1h", "CCP2h", "C1", "C2"]
+PZ_ROI = ["Pz", "CPP1h", "CPP2h", "PPO1h", "PPO2h", "P1", "P2"]
+MEASURES = {
+    "n2": (CZ_ROI, 0.200, 0.400),  # conflict detection
+    "p3": (PZ_ROI, 0.400, 0.700),  # stimulus evaluation
+    "lsp": (PZ_ROI, 0.800, 0.900),  # late sustained potential
+}
+
 # Breaks: a gap between stimuli longer than BREAK_GAP_S is marked "BAD_break", leaving
 # room around the neighbouring trials so no epoch overlaps it (must exceed TMAX and -TMIN).
 BREAK_GAP_S = 10.0  # normal gaps reach ~9 s (1 s digits + up to 8.14 s blank); breaks are longer
@@ -365,12 +378,25 @@ def annotate(raw: mne.io.BaseRaw, trials: pd.DataFrame) -> None:
     raw.set_annotations(responses + trial_annotations + break_annotations)
 
 
-def average():
-    pass
+def average(epochs):
+    evokeds = []
+    for condition in ["easy", "hard"]:
+        evoked = epochs[condition].average()
+        evoked.comment = condition
+        evokeds.append(evoked)
+
+    return evokeds
 
 
-def window_means():
-    pass
+def window_means(evokeds):
+    erp_measures = {}
+    for evoked in evokeds:
+        for measure, (channels, tmin, tmax) in MEASURES.items():
+            data = evoked.get_data(picks=channels, tmin=tmin, tmax=tmax)
+            mean = float(data.mean() * 1e6)
+            erp_measures[f"{measure}_{evoked.comment}"] = mean
+
+    return erp_measures
 
 
 def easy_or_hard(event_type: str) -> str:

@@ -3,24 +3,40 @@ import openneuro as on
 import pyprep
 
 import processing
-from subject import Cohort
+from subject import DERIVATIVES_DIR, Cohort
 
 
 def main() -> None:
     mne.set_log_level("warning")  # MNE prints a lot at its default level
     pyprep.setup_logging("info")  # pyprep reports which channels it flags and why
     # download_dataset()
-    cohort = Cohort.from_participants()
-    # print(cohort.subjects[0].load("events"))
-    subject = cohort.included()[0]
-    trials = processing.match_trials(
-        subject.load_table("events"), subject.load_table("log_1"), subject.load_table("log_2")
-    )
-    print(trials)
 
-    epochs, qc = processing.clean(subject.load_raw(), trials, subject.load_montage())
+    # cohort.tsv remembers each person's files (including ones the pipeline saved),
+    # so a rerun can pick up where the last one stopped.
+    if (DERIVATIVES_DIR / "cohort.tsv").exists():
+        cohort = Cohort.load()
+    else:
+        cohort = Cohort.from_participants()
+    subject = cohort.included()[0]
+
+    if "epochs" in subject.files:  # cleaned on an earlier run: skip the slow part
+        epochs = subject.load_epochs()
+    else:
+        trials = processing.match_trials(
+            subject.load_table("events"), subject.load_table("log_1"), subject.load_table("log_2")
+        )
+        epochs, subject.qc = processing.clean(subject.load_raw(), trials, subject.load_montage())
+        subject.save("epochs", epochs)
+        cohort.save()
     print(epochs)
-    print(qc)
+
+    evokeds = processing.average(epochs)
+    print(evokeds)
+    subject.save("evoked", evokeds)
+
+    subject.erp_measures = processing.window_means(evokeds)
+    print(subject.erp_measures)
+    cohort.save()
 
 
 # for subject in cohort.subjects:

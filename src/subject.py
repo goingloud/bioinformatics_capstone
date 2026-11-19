@@ -156,6 +156,13 @@ class Subject:
             raise TypeError(f"'raw' is a {type(raw).__name__}, not a recording")
         return raw
 
+    def load_epochs(self) -> mne.BaseEpochs:
+        """Like load("epochs"), but promises epochs, so type checkers know what comes back."""
+        epochs = self.load("epochs")
+        if not isinstance(epochs, mne.BaseEpochs):
+            raise TypeError(f"'epochs' is a {type(epochs).__name__}, not epochs")
+        return epochs
+
     def load_montage(self) -> mne.channels.DigMontage:
         """This person's scanned electrode positions (including FCz, the reference)."""
         montage = self.load("coords")
