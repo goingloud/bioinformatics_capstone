@@ -10,6 +10,11 @@ dependencies:
   - openneuro-py
   - mne-bids
   - mne
+  - mne-qt-browser  # interactive plots in the demo notebook
+  - onnxruntime  # runs ICLabel's classifier
+  - pandas
+  - scipy
+  - statsmodels  # analysis
   - python=3.12
   - ipykernel
   - ruff

@@ -23,6 +23,7 @@ BASELINE = (-0.2, 0.0)
 # Trial labels written by annotate(); "/" makes them tags, so epochs["easy"] or
 # epochs["valid"] each select every matching label.
 EVENT_ID = {"easy/valid": 1, "hard/valid": 2, "easy/invalid": 3, "hard/invalid": 4}
+CONDITIONS = ("easy", "hard")  # the tags shared by those labels; averaged and measured separately
 
 # ERP measures: mean voltage over a group of channels and a time window (seconds).
 # Windows and centre electrodes are the thesis's (Dzianok 2023: N2 at Cz, P3 and LSP at
@@ -164,7 +165,7 @@ def clean(
     epochs, _ = reject_bad_epochs(epochs)
 
     qc = quality_counts(bad_channels, ica, n_valid, epochs)
-    for condition in ("easy", "hard"):
+    for condition in CONDITIONS:
         n = qc[f"n_epochs_{condition}"]
         if n < MIN_TRIALS:
             raise Excluded(f"only {n} {condition} epochs left after cleaning (need {MIN_TRIALS})")
@@ -180,9 +181,7 @@ def quality_counts(
         "n_ica_removed": len(ica.exclude),
         "n_epochs_valid": n_valid,
         "n_epochs_rejected": n_valid - len(epochs),
-        "n_epochs_easy": len(epochs["easy"]),
-        "n_epochs_hard": len(epochs["hard"]),
-    }
+    } | {f"n_epochs_{condition}": len(epochs[condition]) for condition in CONDITIONS}
 
 
 def preprocess(
@@ -378,24 +377,30 @@ def annotate(raw: mne.io.BaseRaw, trials: pd.DataFrame) -> None:
     raw.set_annotations(responses + trial_annotations + break_annotations)
 
 
-def average(epochs):
+def average(epochs: mne.BaseEpochs) -> list[mne.Evoked]:
+    """Average each condition's epochs into one ERP, labelled by its comment ("easy", "hard")."""
     evokeds = []
-    for condition in ["easy", "hard"]:
+    for condition in CONDITIONS:
         evoked = epochs[condition].average()
+        if not isinstance(evoked, mne.Evoked):  # a list only with by_event_type=True
+            raise TypeError(f"expected one Evoked for {condition}, got {type(evoked).__name__}")
         evoked.comment = condition
         evokeds.append(evoked)
-
     return evokeds
 
 
-def window_means(evokeds):
-    erp_measures = {}
+def window_means(evokeds: list[mne.Evoked]) -> dict[str, float]:
+    """Mean voltage (µV) of each MEASURES window, per condition, e.g. {"p3_easy": 4.6, ...}.
+
+    Each value averages over the measure's channels and time window. Keys combine the
+    measure and the Evoked's comment, which become the erp_ columns in cohort.tsv.
+    """
+    erp_measures: dict[str, float] = {}
     for evoked in evokeds:
         for measure, (channels, tmin, tmax) in MEASURES.items():
-            data = evoked.get_data(picks=channels, tmin=tmin, tmax=tmax)
-            mean = float(data.mean() * 1e6)
-            erp_measures[f"{measure}_{evoked.comment}"] = mean
-
+            # MNE's hint leaves out a list of channel names, which its docs allow
+            data = evoked.get_data(picks=channels, tmin=tmin, tmax=tmax)  # pyright: ignore[reportArgumentType]
+            erp_measures[f"{measure}_{evoked.comment}"] = float(data.mean() * 1e6)  # V -> µV
     return erp_measures
 
 
