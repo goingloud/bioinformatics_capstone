@@ -32,11 +32,13 @@ from pathlib import Path
 from typing import Any, Self
 
 import mne
+import openneuro
 import pandas as pd
 from mne_bids import get_bids_path_from_fname, read_raw_bids
 
 # Settings. Paths are relative, so run the pipeline from the project root.
 BIDS_DIR = Path("raw_data")
+DATASET = "ds004796"  # PEARL-Neuro on OpenNeuro
 TASK = "msit"
 DERIVATIVES_DIR = BIDS_DIR / "derivatives" / "msit_pipeline"
 
@@ -237,8 +239,7 @@ class Cohort:
             "events"  stimulus and response times on the EEG clock, with condition codes
             "log_1"   task log for block 1: digits shown and buttons pressed (for scoring)
             "log_2"   task log for block 2
-            "coords"  electrode positions scanned at the session (CapTrak), including FCz
-
+            "coords"  electrode positions scanned at the session (CapTrak)
         This is the first screening step: anyone missing one of these files is excluded,
         with the missing file named as the reason. Excluded people are marked, not removed,
         so everyone still appears in cohort.tsv with their reason.
@@ -277,6 +278,28 @@ class Cohort:
             subjects.append(subject)
 
         return cls(subjects)
+
+    def restore(self, saved: "Cohort") -> None:
+        """Carry an earlier run's results over to the people still included.
+
+        Who is included comes from this cohort (so people downloaded since are picked
+        up); their saved files, QC counts and ERP measures come from saved. Saved files
+        that no longer exist are dropped, so deleting one makes that step run again.
+        """
+        previous = {}  # sub_id -> that person's Subject from the earlier run
+        for old in saved.subjects:
+            previous[old.sub_id] = old
+
+        for subject in self.included():
+            if subject.sub_id not in previous:
+                continue
+            old = previous[subject.sub_id]
+            for name, path in old.files.items():
+                # Keep saved results that still exist; original files come from screening.
+                if path.exists() and name not in subject.files:
+                    subject.files[name] = path
+            subject.qc = old.qc
+            subject.erp_measures = old.erp_measures
 
     def included(self) -> list[Subject]:
         """The subjects not ruled out so far. Shrinks as each step excludes people.
@@ -353,3 +376,25 @@ class Cohort:
             subjects.append(subject)
 
         return cls(subjects)
+
+
+def download_subject(number: int, bids_dir: Path = BIDS_DIR) -> str:
+    """Download one person's MSIT files from OpenNeuro and return their ID, e.g. 2 -> "sub-02".
+
+    Gets the recording and events, the task logs and the scanned electrode positions,
+    plus the dataset-wide files every person needs. Files already on disk are skipped.
+    """
+    sub_id = f"sub-{number:02d}"
+    openneuro.download(
+        dataset=DATASET,
+        target_dir=bids_dir,
+        include=[
+            "participants.tsv",
+            "participants.json",
+            f"task-{TASK}_*.json",  # task settings and event code key, shared by everyone
+            f"{sub_id}/eeg/*task-{TASK}*",
+            f"sourcedata/{sub_id}/logfiles/*task-{TASK}*",
+            f"sourcedata/{sub_id}/coords/",
+        ],
+    )
+    return sub_id

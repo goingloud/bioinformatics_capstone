@@ -176,12 +176,15 @@ def quality_counts(
     bad_channels: list[str], ica: mne.preprocessing.ICA, n_valid: int, epochs: mne.Epochs
 ) -> dict[str, int]:
     """How much each cleaning step changed: the numbers a methods section reports."""
-    return {
+    counts = {
         "n_bad_channels": len(bad_channels),
         "n_ica_removed": len(ica.exclude),
         "n_epochs_valid": n_valid,
         "n_epochs_rejected": n_valid - len(epochs),
-    } | {f"n_epochs_{condition}": len(epochs[condition]) for condition in CONDITIONS}
+    }
+    for condition in CONDITIONS:  # n_epochs_easy, n_epochs_hard
+        counts[f"n_epochs_{condition}"] = len(epochs[condition])
+    return counts
 
 
 def preprocess(
@@ -246,11 +249,13 @@ def fit_ica(raw: mne.io.BaseRaw) -> tuple[mne.preprocessing.ICA, mne.io.BaseRaw]
     probabilities = result["y_pred_proba"]  # how sure ICLabel is of each label (0-1)
 
     exclude = []
+    removed_labels = []
     for index, label in enumerate(labels):
         if label in ICLABEL_REMOVE and probabilities[index] >= ICLABEL_MIN_PROBABILITY:
             exclude.append(index)
+            removed_labels.append(label)
     ica.exclude = exclude
-    print(f"ICA removing {len(exclude)} of {ica.n_components_}: {[labels[i] for i in exclude]}")
+    print(f"ICA removing {len(exclude)} of {ica.n_components_}: {removed_labels}")
     return ica, raw_ica_task
 
 
@@ -314,7 +319,10 @@ def find_bad_channels(raw: mne.io.BaseRaw) -> list[str]:
     noisy.find_bad_by_hfnoise()  # unusually much high-frequency noise
     noisy.find_bad_by_SNR()  # both of the above at once; needs them run first
     noisy.find_bad_by_ransac()  # can't be predicted from its neighbours' signals
-    return [str(name) for name in noisy.get_bads()]  # pyprep gives numpy strings
+    bad_channels = []
+    for name in noisy.get_bads():
+        bad_channels.append(str(name))  # pyprep gives numpy strings
+    return bad_channels
 
 
 def annotate(raw: mne.io.BaseRaw, trials: pd.DataFrame) -> None:
@@ -328,17 +336,26 @@ def annotate(raw: mne.io.BaseRaw, trials: pd.DataFrame) -> None:
     # Annotation times count from orig_time, so shift by the recording's first sample
     # (0 for this dataset, but this keeps it correct in general).
     orig_time = raw.annotations.orig_time
-    offset = raw.first_time if orig_time is not None else 0.0
+    if orig_time is not None:
+        offset = raw.first_time
+    else:
+        offset = 0.0
     onsets = list(trials["onset"])
     recording_end = raw.times[-1]
 
     # Trial labels
+    trial_onsets = []
+    for onset in onsets:
+        trial_onsets.append(onset + offset)
     trial_labels = []
     for row in trials.to_dict("records"):
-        validity = "valid" if row["valid"] else "invalid"
+        if row["valid"]:
+            validity = "valid"
+        else:
+            validity = "invalid"
         trial_labels.append(f"{row['condition']}/{validity}")
     trial_annotations = mne.Annotations(
-        onset=[onset + offset for onset in onsets],
+        onset=trial_onsets,
         duration=0.0,
         description=trial_labels,
         orig_time=orig_time,
