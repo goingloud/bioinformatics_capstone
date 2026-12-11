@@ -378,6 +378,21 @@ class Cohort:
         return cls(subjects)
 
 
+def download_participants(bids_dir: Path = BIDS_DIR) -> None:
+    """Download the participants table from OpenNeuro, if it isn't on disk yet.
+
+    Cohort.from_participants() reads it to know who is in the study, so on a fresh
+    copy of the project this has to come first.
+    """
+    if (bids_dir / "participants.tsv").exists():
+        return
+    openneuro.download(
+        dataset=DATASET,
+        target_dir=bids_dir,
+        include=["participants.tsv", "participants.json"],
+    )
+
+
 def download_subject(number: int, bids_dir: Path = BIDS_DIR) -> str:
     """Download one person's MSIT files from OpenNeuro and return their ID, e.g. 2 -> "sub-02".
 
@@ -393,8 +408,7 @@ def download_subject(number: int, bids_dir: Path = BIDS_DIR) -> str:
             "participants.json",
             f"task-{TASK}_*.json",  # task settings and event code key, shared by everyone
             f"{sub_id}/eeg/*task-{TASK}*",
-            f"sourcedata/{sub_id}/logfiles/*task-{TASK}*",
-            f"sourcedata/{sub_id}/coords/",
+            f"sourcedata/{sub_id}",
         ],
     )
     return sub_id

@@ -15,7 +15,13 @@ import pyprep
 
 import analysis
 import processing
-from subject import DERIVATIVES_DIR, Cohort, Subject, download_subject
+from subject import (
+    DERIVATIVES_DIR,
+    Cohort,
+    Subject,
+    download_participants,
+    download_subject,
+)
 
 
 def main() -> None:
@@ -30,6 +36,8 @@ def main() -> None:
 
     mne.set_log_level("warning")  # MNE prints a lot at its default level
     pyprep.setup_logging("info")  # pyprep reports which channels it flags and why
+
+    download_participants()  # on a fresh copy, the list of who is in the study
 
     # Download anyone in the chosen range whose files aren't on disk yet.
     screened = Cohort.from_participants().subjects[:n_people]  # [:None] is everyone

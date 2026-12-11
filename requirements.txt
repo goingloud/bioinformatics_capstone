@@ -1,0 +1,16 @@
+mne
+mne-bids
+mne-icalabel
+mne-qt-browser
+pyprep
+autoreject
+openneuro-py
+onnxruntime
+pandas
+scipy
+statsmodels
+nbformat
+ipympl
+ipykernel
+jupyterlab
+PyQt6
